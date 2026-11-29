@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -8,7 +9,7 @@ using RoslynMcp.Tools;
 namespace RoslynMcp;
 
 /// <summary>
-/// Runs in front of every tool call. Three jobs, all found by watching small local models drive
+/// Runs in front of every tool call. Four jobs, all found by watching small local models drive
 /// the server (cpu-llm-bench/roslyn-agent, 2026-11-27):
 ///
 /// 1. Argument coercion. Smaller models routinely send <c>"dryRun": "false"</c>, <c>"line": "12"</c>
@@ -26,6 +27,11 @@ namespace RoslynMcp;
 ///    edit with dryRun:true and then reported the work as done, although the result already said "Nothing
 ///    was written" in its last field. A dryRun result now starts with a <c>dryRunOnly</c> field naming the
 ///    call that applies the change.
+///
+/// 4. Stale positions. After deleting one method, models reuse the next method's line number from a result
+///    taken before the delete; it now points at something else. A write result now starts with a
+///    <c>positionsShifted</c> field naming the edited files, and an error from a positional call into a file
+///    edited earlier in the session says that its line numbers may be stale.
 /// </summary>
 public static class ToolCallFilter
 {
@@ -78,6 +84,7 @@ public static class ToolCallFilter
         {
             LeadWithDryRunNote(name, result);
         }
+        TrackEdits(name, args, result);
         if (autoLoaded is not null)
         {
             result.Content.Add(new TextContentBlock
@@ -127,6 +134,87 @@ public static class ToolCallFilter
             rewritten[key] = value;
         }
         block.Text = rewritten.ToJsonString();
+    }
+
+    private static readonly ConcurrentDictionary<string, byte> EditedFiles = new(StringComparer.Ordinal);
+
+    /// <summary>
+    /// Records files changed by an applied write and says so at the top of its result; adds a stale-position
+    /// hint to an error from a positional call into a file edited earlier. A load_solution call starts over.
+    /// </summary>
+    public static void TrackEdits(string toolName, IDictionary<string, JsonElement>? args, CallToolResult result)
+    {
+        if (toolName == "load_solution")
+        {
+            EditedFiles.Clear();
+            return;
+        }
+        if (result.IsError == true || result.Content.Count == 0 || result.Content[0] is not TextContentBlock block) return;
+
+        JsonObject? original;
+        try
+        {
+            original = JsonNode.Parse(block.Text) as JsonObject;
+        }
+        catch (JsonException)
+        {
+            return;
+        }
+        if (original is null) return;
+
+        if (original["error"] is JsonValue err && err.TryGetValue<string>(out var message))
+        {
+            var file = args is not null && args.TryGetValue("filePath", out var fp) && fp.ValueKind == JsonValueKind.String
+                ? Normalize(fp.GetString()!)
+                : null;
+            var positional = args is not null && args.TryGetValue("line", out var line) && line.ValueKind == JsonValueKind.Number;
+            if (file is not null && positional && EditedFiles.ContainsKey(file))
+            {
+                original["error"] = message + $" Note: {Path.GetFileName(file)} was edited by an earlier call in this " +
+                                    "session, so a line number taken from a result before that edit may now point at " +
+                                    "something else. Get fresh positions (document_outline, find_unused_members) or " +
+                                    "pass fullyQualifiedName.";
+                block.Text = original.ToJsonString();
+            }
+            return;
+        }
+
+        if (original["applied"] is not JsonValue a || !a.TryGetValue<bool>(out var applied) || !applied ||
+            original["changes"] is not JsonArray changes)
+        {
+            return;
+        }
+        var files = changes.OfType<JsonObject>()
+            .Select(c => c["file"] is JsonValue f && f.TryGetValue<string>(out var path) ? path : null)
+            .Where(path => !string.IsNullOrEmpty(path))
+            .Select(path => Normalize(path!))
+            .Distinct(StringComparer.Ordinal)
+            .ToList();
+        if (files.Count == 0) return;
+        foreach (var f in files) EditedFiles[f] = 0;
+
+        var note = $"Edited: {string.Join(", ", files.Select(Path.GetFileName))}. Line and column numbers for " +
+                   (files.Count == 1 ? "this file" : "these files") + " from earlier results are now out of date; " +
+                   "for further edits get fresh positions (document_outline, find_unused_members) or pass fullyQualifiedName.";
+        var rewritten = new JsonObject { ["positionsShifted"] = note };
+        foreach (var (key, value) in original.ToList())
+        {
+            original.Remove(key);
+            rewritten[key] = value;
+        }
+        block.Text = rewritten.ToJsonString();
+    }
+
+    private static string Normalize(string path)
+    {
+        try
+        {
+            return Path.GetFullPath(path);
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return path;
+        }
     }
 
     private static CallToolResult ErrorResult(string message) => new()

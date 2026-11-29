@@ -157,6 +157,58 @@ public class ToolCallFilterTests
         Text(result).Should().Be(text);
     }
 
+    [Fact]
+    public void An_applied_write_leads_with_the_files_whose_positions_moved()
+    {
+        var file = Path.Combine(Path.GetTempPath(), $"shift-{Guid.NewGuid():N}", "OrderService.cs");
+        var result = TextResult(JsonSerializer.Serialize(new
+        {
+            applied = true, changedFileCount = 1, changes = new[] { new { file, edits = Array.Empty<object>() } }
+        }));
+
+        ToolCallFilter.TrackEdits("delete_member", Args("{}"), result);
+
+        var doc = JsonDocument.Parse(Text(result)).RootElement;
+        doc.EnumerateObject().First().Name.Should().Be("positionsShifted");
+        doc.GetProperty("positionsShifted").GetString().Should().Contain("OrderService.cs")
+            .And.Contain("out of date").And.Contain("fullyQualifiedName");
+        doc.GetProperty("applied").GetBoolean().Should().BeTrue();
+    }
+
+    [Fact]
+    public void A_positional_error_in_an_edited_file_mentions_stale_line_numbers()
+    {
+        var file = Path.Combine(Path.GetTempPath(), $"shift-{Guid.NewGuid():N}", "OrderService.cs");
+        var other = Path.Combine(Path.GetDirectoryName(file)!, "Untouched.cs");
+        ToolCallFilter.TrackEdits("delete_member", Args("{}"), TextResult(JsonSerializer.Serialize(new
+        {
+            applied = true, changes = new[] { new { file } }
+        })));
+        const string error = """{"error":"'string' is not declared in source in the loaded solution."}""";
+
+        var inEdited = TextResult(error);
+        ToolCallFilter.TrackEdits("delete_member",
+            Args(JsonSerializer.Serialize(new { filePath = file, line = 35, column = 21 })), inEdited);
+        var inOther = TextResult(error);
+        ToolCallFilter.TrackEdits("delete_member",
+            Args(JsonSerializer.Serialize(new { filePath = other, line = 35, column = 21 })), inOther);
+
+        JsonDocument.Parse(Text(inEdited)).RootElement.GetProperty("error").GetString().Should()
+            .StartWith("'string' is not declared").And.Contain("was edited by an earlier call");
+        Text(inOther).Should().Be(error);
+    }
+
+    [Fact]
+    public void Dry_runs_and_failed_writes_are_not_tracked_as_edits()
+    {
+        var text = """{"applied":false,"dryRun":true,"changes":[{"file":"/x/A.cs"}]}""";
+        var result = TextResult(text);
+
+        ToolCallFilter.TrackEdits("delete_member", Args("{}"), result);
+
+        Text(result).Should().Be(text);
+    }
+
     private sealed class TempTree : IDisposable
     {
         public string Root { get; } = Directory.CreateTempSubdirectory("roslynmcp-filter-").FullName;

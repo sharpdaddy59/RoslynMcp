@@ -65,6 +65,10 @@ Two more allowances for less precise clients, smaller local models especially:
   was written, and the same call with `dryRun: false` applies it (or, if the preview found
   conflicts, that the real call wouldn't apply either). Models were previewing every edit and
   then reporting the work as done.
+- **Edits say which positions moved.** A write result starts with a `positionsShifted` field naming
+  the edited files: line numbers for them from earlier results are out of date. If a later
+  call by position into one of those files fails, the error says so. Models were deleting one
+  method and then reusing the next one's old line number.
 
 The original nine tools are read-only: nothing they do modifies your code.
 `apply_rename` and `extract_interface` write to disk; `find_unused_members` is
