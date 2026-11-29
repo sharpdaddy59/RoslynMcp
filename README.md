@@ -61,6 +61,10 @@ Two more allowances for less precise clients, smaller local models especially:
   when exactly one source symbol matches. If several match, the error lists them.
 - **Solution path as filePath.** Passing the .sln/.slnx/.csproj (or a directory) as `filePath`
   returns an error saying to pass the .cs file with a position, or a `fullyQualifiedName`.
+- **Dry runs say what's next.** A `dryRun: true` result starts with a `dryRunOnly` field: nothing
+  was written, and the same call with `dryRun: false` applies it (or, if the preview found
+  conflicts, that the real call wouldn't apply either). Models were previewing every edit and
+  then reporting the work as done.
 
 The original nine tools are read-only: nothing they do modifies your code.
 `apply_rename` and `extract_interface` write to disk; `find_unused_members` is
