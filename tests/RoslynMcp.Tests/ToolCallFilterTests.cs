@@ -1,5 +1,6 @@
 using System.Text.Json;
 using FluentAssertions;
+using ModelContextProtocol.Protocol;
 using Xunit;
 
 namespace RoslynMcp.Tests;
@@ -110,6 +111,50 @@ public class ToolCallFilterTests
 
         tmp.File("Second.csproj");
         ToolCallFilter.FindSolutionCandidates(null, tmp.Root).Should().BeEmpty();
+    }
+
+    private static CallToolResult TextResult(string json) => new() { Content = [new TextContentBlock { Text = json }] };
+
+    private static string Text(CallToolResult r) => ((TextContentBlock)r.Content[0]).Text;
+
+    [Fact]
+    public void A_dry_run_result_leads_with_the_call_that_applies_it()
+    {
+        var result = TextResult("""{"symbol":{"name":"Describe"},"applied":false,"dryRun":true,"wouldApply":true,"message":"Dry run: Nothing was written."}""");
+
+        ToolCallFilter.LeadWithDryRunNote("delete_member", result);
+
+        var doc = JsonDocument.Parse(Text(result)).RootElement;
+        doc.EnumerateObject().Select(p => p.Name).Should()
+            .Equal("dryRunOnly", "symbol", "applied", "dryRun", "wouldApply", "message");
+        doc.GetProperty("dryRunOnly").GetString().Should().Contain("nothing was written")
+            .And.Contain("call delete_member again").And.Contain("dryRun: false");
+        doc.GetProperty("symbol").GetProperty("name").GetString().Should().Be("Describe");
+    }
+
+    [Fact]
+    public void A_dry_run_that_would_not_apply_says_so_instead()
+    {
+        var result = TextResult("""{"applied":false,"dryRun":true,"wouldApply":false,"conflicts":["CS0103"]}""");
+
+        ToolCallFilter.LeadWithDryRunNote("change_signature", result);
+
+        var note = JsonDocument.Parse(Text(result)).RootElement.GetProperty("dryRunOnly").GetString();
+        note.Should().Contain("would not apply").And.NotContain("dryRun: false");
+    }
+
+    [Theory]
+    [InlineData("""{"applied":true,"changedFileCount":1}""")]
+    [InlineData("""{"error":"Symbol not found: 'X'"}""")]
+    [InlineData("""{"applied":true,"dryRun":true}""")]
+    [InlineData("not json")]
+    public void Leaves_applied_error_and_non_json_results_alone(string text)
+    {
+        var result = TextResult(text);
+
+        ToolCallFilter.LeadWithDryRunNote("delete_member", result);
+
+        Text(result).Should().Be(text);
     }
 
     private sealed class TempTree : IDisposable

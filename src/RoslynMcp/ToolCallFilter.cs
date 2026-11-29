@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using ModelContextProtocol.Protocol;
 using ModelContextProtocol.Server;
 using RoslynMcp.Tools;
@@ -7,7 +8,7 @@ using RoslynMcp.Tools;
 namespace RoslynMcp;
 
 /// <summary>
-/// Runs in front of every tool call. Two jobs, both found by watching small local models drive
+/// Runs in front of every tool call. Three jobs, all found by watching small local models drive
 /// the server (cpu-llm-bench/roslyn-agent, 2026-11-27):
 ///
 /// 1. Argument coercion. Smaller models routinely send <c>"dryRun": "false"</c>, <c>"line": "12"</c>
@@ -20,6 +21,11 @@ namespace RoslynMcp;
 ///    is loaded and exactly one candidate can be found, from the call's filePath (nearest ancestor
 ///    directory containing a .sln/.slnx) or else the server's working directory, it is loaded and the
 ///    call proceeds, with a note saying so. If the choice is ambiguous, the error lists the candidates.
+///
+/// 3. Dry-run results lead with the next step. Qwen3-30B (and granite, Qwen3-8B) repeatedly previewed every
+///    edit with dryRun:true and then reported the work as done, although the result already said "Nothing
+///    was written" in its last field. A dryRun result now starts with a <c>dryRunOnly</c> field naming the
+///    call that applies the change.
 /// </summary>
 public static class ToolCallFilter
 {
@@ -68,6 +74,10 @@ public static class ToolCallFilter
         }
 
         var result = await next(context, cancellationToken);
+        if (args is not null && args.TryGetValue("dryRun", out var dr) && dr.ValueKind == JsonValueKind.True)
+        {
+            LeadWithDryRunNote(name, result);
+        }
         if (autoLoaded is not null)
         {
             result.Content.Add(new TextContentBlock
@@ -77,6 +87,47 @@ public static class ToolCallFilter
         }
         return result;
     };
+
+    /// <summary>
+    /// Rewrites a dry-run result so its first field says nothing was written and what to call next.
+    /// Only touches a JSON object result that reports <c>dryRun: true</c> and was not applied; errors,
+    /// refusals without that shape and non-JSON results are left alone.
+    /// </summary>
+    public static void LeadWithDryRunNote(string toolName, CallToolResult result)
+    {
+        if (result.IsError == true || result.Content.Count == 0 || result.Content[0] is not TextContentBlock block) return;
+
+        JsonObject? original;
+        try
+        {
+            original = JsonNode.Parse(block.Text) as JsonObject;
+        }
+        catch (JsonException)
+        {
+            return;
+        }
+        if (original is null || original.ContainsKey("error") ||
+            original["dryRun"] is not JsonValue d || !d.TryGetValue<bool>(out var isDryRun) || !isDryRun ||
+            (original["applied"] is JsonValue a && a.TryGetValue<bool>(out var applied) && applied))
+        {
+            return;
+        }
+
+        var wouldApply = original["wouldApply"] is JsonValue w && w.TryGetValue<bool>(out var wa) && wa;
+        var note = wouldApply
+            ? $"PREVIEW ONLY: nothing was written. To make this change, call {toolName} again with the same " +
+              "arguments and dryRun: false. The change is not done until a call returns applied: true."
+            : "PREVIEW ONLY: nothing was written, and the real call would not apply either; see message and " +
+              "conflicts below.";
+
+        var rewritten = new JsonObject { ["dryRunOnly"] = note };
+        foreach (var (key, value) in original.ToList())
+        {
+            original.Remove(key);
+            rewritten[key] = value;
+        }
+        block.Text = rewritten.ToJsonString();
+    }
 
     private static CallToolResult ErrorResult(string message) => new()
     {
