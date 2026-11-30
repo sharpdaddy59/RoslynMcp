@@ -24,6 +24,9 @@ builder.Services
     .WithStdioServerTransport()
     .WithToolsFromAssembly()
     // Argument coercion + auto-load in front of every tool: see ToolCallFilter.
-    .WithRequestFilters(filters => filters.AddCallToolFilter(RoslynMcp.ToolCallFilter.Create));
+    // Tools are listed in a fixed order (see ToolOrder), not the SDK's enumeration order.
+    .WithRequestFilters(filters => filters
+        .AddCallToolFilter(RoslynMcp.ToolCallFilter.Create)
+        .AddListToolsFilter(RoslynMcp.ToolOrder.Create));
 
 await builder.Build().RunAsync();
