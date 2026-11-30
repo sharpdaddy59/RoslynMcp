@@ -11,44 +11,43 @@ namespace RoslynMcp;
 /// changed) and that alone flipped one model from applying deletes to only ever previewing them.
 /// Fixing the order makes it a deliberate, reviewable choice that survives SDK upgrades.
 ///
-/// The order follows a typical session: load, find your way around, analyse, then change things.
+/// The order is the one v2.2.0 (MCP SDK 0.6) happened to produce. It looks arbitrary, but it is the
+/// order every model was benchmarked with, and the one that measured best (a grouped
+/// load/navigate/analyse/edit order and the SDK 2.4 order both did worse on Qwen3-30B).
+/// Change it only with a re-run of the local-model benchmark.
 /// A tool missing from the list (a new one) goes at the end; a test makes sure every tool is listed.
 /// </summary>
 public static class ToolOrder
 {
     public static readonly IReadOnlyList<string> Names =
     [
-        // Setup
-        "load_solution",
-        "list_projects",
-        // Navigate and read
-        "symbol_search",
-        "document_outline",
-        "get_symbol_info",
-        "go_to_definition",
-        "find_references",
-        "find_callers",
-        "find_implementations",
-        "get_type_hierarchy",
-        // Analyse (read-only)
-        "get_diagnostics",
-        "find_unused_members",
-        "find_unused_parameters",
-        "analyze_change_impact",
-        "list_code_fixes",
-        // Change code
-        "rename_symbol_preview",
-        "apply_rename",
-        "change_signature",
-        "delete_member",
-        "apply_code_fix",
-        "extract_interface",
-        "implement_interface",
-        "implement_abstract",
         "generate_overrides",
-        "move_type_to_file",
-        "move_type_to_namespace",
+        "extract_interface",
+        "list_projects",
         "rename_namespace",
+        "find_references",
+        "find_unused_members",
+        "symbol_search",
+        "find_implementations",
+        "implement_abstract",
+        "find_callers",
+        "apply_code_fix",
+        "get_symbol_info",
+        "find_unused_parameters",
+        "delete_member",
+        "document_outline",
+        "implement_interface",
+        "get_diagnostics",
+        "move_type_to_namespace",
+        "list_code_fixes",
+        "load_solution",
+        "go_to_definition",
+        "rename_symbol_preview",
+        "change_signature",
+        "move_type_to_file",
+        "analyze_change_impact",
+        "apply_rename",
+        "get_type_hierarchy",
     ];
 
     private static readonly Dictionary<string, int> Rank =

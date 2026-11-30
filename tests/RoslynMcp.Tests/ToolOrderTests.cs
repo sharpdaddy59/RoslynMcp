@@ -32,12 +32,6 @@ public class ToolOrderTests
             .Select(n => new Tool { Name = n }).ToList();
 
         ToolOrder.Sort(input).Select(t => t.Name).Should().Equal(
-            "load_solution", "find_unused_members", "delete_member", "zeta_new", "alpha_new");
-    }
-
-    [Fact]
-    public void Starts_with_load_solution()
-    {
-        ToolOrder.Names[0].Should().Be("load_solution");
+            "find_unused_members", "delete_member", "load_solution", "zeta_new", "alpha_new");
     }
 }

@@ -69,10 +69,10 @@ Two more allowances for less precise clients, smaller local models especially:
   the edited files: line numbers for them from earlier results are out of date. If a later
   call by position into one of those files fails, the error says so. Models were deleting one
   method and then reusing the next one's old line number.
-- **A fixed tool order.** `tools/list` returns the tools in one deliberate order (load, navigate,
-  analyse, then the tools that edit; see `ToolOrder.cs`), not the SDK's enumeration order. The
-  order is part of what a model reads, and an SDK upgrade that only reshuffled it was enough to
-  turn one model's deletes into previews.
+- **A fixed tool order.** `tools/list` returns the tools in one pinned order (`ToolOrder.cs`), not
+  the SDK's enumeration order. The order is part of what a model reads: an SDK upgrade that only
+  reshuffled it turned one model's deletes into previews. The pinned order is the v2.2.0 one, which
+  every model was benchmarked with and which measured best.
 
 The original nine tools are read-only: nothing they do modifies your code.
 `apply_rename` and `extract_interface` write to disk; `find_unused_members` is
