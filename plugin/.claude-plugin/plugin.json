@@ -1,7 +1,7 @@
 {
   "name": "roslyn",
   "displayName": "RoslynMcp",
-  "version": "2.2.0",
+  "version": "2.3.0",
   "description": "Semantic C# tools for Claude Code, powered by Roslyn: find-references, go-to-definition, implementations, diagnostics, and solution-wide edits with a compile-before-write check. Installs the roslyn-mcp .NET tool from the latest GitHub Release on first launch.",
   "author": {
     "name": "Greg Haley",

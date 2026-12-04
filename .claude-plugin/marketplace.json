@@ -10,7 +10,7 @@
       "name": "roslyn",
       "source": "./plugin",
       "description": "Semantic C# navigation, diagnostics, and refactoring via the roslyn-mcp MCP server; installs the .NET tool on first launch.",
-      "version": "2.2.0",
+      "version": "2.3.0",
       "category": "development",
       "tags": ["csharp", "dotnet", "roslyn", "mcp"]
     }
