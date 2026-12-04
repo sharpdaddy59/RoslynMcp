@@ -39,6 +39,8 @@ namespace RoslynMcp;
 ///    It also skipped that named retry, so when the failed call's line and column were exactly on a declaration's
 ///    name before the edit, nothing is declared there now and the symbol still exists, the call is run again on
 ///    that symbol by fullyQualifiedName and the result leads with a <c>positionAdjusted</c> note saying so.
+///    The reverse case, a stale position that lands exactly on a different declaration's name, would succeed on
+///    the wrong member; it is refused (naming both) while no result has shown the file since the edit.
 /// </summary>
 public static class ToolCallFilter
 {
@@ -86,6 +88,8 @@ public static class ToolCallFilter
             }
         }
 
+        if (await CheckWrongTargetAsync(name, args, cancellationToken) is { } refusal) return ErrorResult(refusal);
+
         var before = WorkspaceHost.LoadedPath is null ? null : WorkspaceHost.Current;  // immutable snapshot
         var result = await next(context, cancellationToken);
         string? adjusted = null;
@@ -98,6 +102,7 @@ public static class ToolCallFilter
         {
             LeadWithDryRunNote(name, result);
         }
+        MarkSeen(result);
         TrackEdits(name, args, result, before);
         await AddFormerSymbolHintAsync(name, args, result, cancellationToken);
         if (adjusted is not null) LeadWithPositionNote(result, adjusted);
@@ -168,6 +173,7 @@ public static class ToolCallFilter
         {
             EditedFiles.Clear();
             PreEditSolutions.Clear();
+            UnseenFiles.Clear();
             return;
         }
         if (result.IsError == true || result.Content.Count == 0 || result.Content[0] is not TextContentBlock block) return;
@@ -215,6 +221,7 @@ public static class ToolCallFilter
         foreach (var f in files)
         {
             EditedFiles[f] = 0;
+            UnseenFiles[f] = 0;
             if (before is null) continue;
             var snapshots = PreEditSolutions.GetOrAdd(f, _ => []);
             lock (snapshots)
@@ -233,6 +240,79 @@ public static class ToolCallFilter
             rewritten[key] = value;
         }
         block.Text = rewritten.ToJsonString();
+    }
+
+    /// <summary>Edited files no result has mentioned since their last edit: positions the model has for them are old.</summary>
+    private static readonly ConcurrentDictionary<string, byte> UnseenFiles = new(StringComparer.Ordinal);
+
+    /// <summary>
+    /// Marks edited files that a result mentions by path as seen: the model may now hold fresh positions for them.
+    /// Call before TrackEdits, which marks the files an applied edit changed as unseen again.
+    /// </summary>
+    public static void MarkSeen(CallToolResult result)
+    {
+        if (UnseenFiles.IsEmpty || ErrorMessage(result) is not null) return;
+        var text = string.Concat(result.Content.OfType<TextContentBlock>().Select(b => b.Text));
+        // A preview names the file but shows no fresh positions.
+        if (text.Contains("\"dryRun\":true", StringComparison.Ordinal)) return;
+        foreach (var file in UnseenFiles.Keys)
+        {
+            if (text.Contains(file, StringComparison.Ordinal) ||
+                text.Contains(JsonEncodedText.Encode(file).ToString(), StringComparison.Ordinal))
+            {
+                UnseenFiles.TryRemove(file, out _);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Refuses a positional call that would act on the wrong declaration: its file was edited earlier in the session
+    /// and no result has shown that file since, its line and column are exactly on declaration X's name now, and
+    /// before the edit they were exactly on a different declaration Y's name. The model's position is from before
+    /// the edit, so it meant Y. Returns the refusal naming both, with the fullyQualifiedName for each, or null.
+    /// </summary>
+    public static async Task<string?> CheckWrongTargetAsync(string toolName, IDictionary<string, JsonElement>? args,
+        CancellationToken cancellationToken = default)
+    {
+        if (args is null || WorkspaceHost.LoadedPath is null) return null;
+        if (!args.TryGetValue("filePath", out var fp) || fp.ValueKind != JsonValueKind.String) return null;
+        if (!args.TryGetValue("line", out var ln) || !ln.TryGetInt32(out var line)) return null;
+        if (!args.TryGetValue("column", out var cl) || !cl.TryGetInt32(out var column)) return null;
+        var file = Normalize(fp.GetString()!);
+        if (!UnseenFiles.ContainsKey(file) || !PreEditSolutions.TryGetValue(file, out var snapshots)) return null;
+
+        var (now, nowExact) = await DeclarationAtAsync(WorkspaceHost.Current, file, line, column, cancellationToken);
+        if (now is null || !nowExact) return null;
+
+        List<Solution> solutions;
+        lock (snapshots) solutions = [.. snapshots];
+        var formerly = new List<ISymbol>();
+        foreach (var solution in solutions)
+        {
+            var (symbol, exact) = await DeclarationAtAsync(solution, file, line, column, cancellationToken);
+            if (symbol is null || !exact) continue;
+            if (SameSymbol(symbol, now)) return null;  // the position was fresh for some state: let it through
+            if (!formerly.Any(s => SameSymbol(s, symbol))) formerly.Add(symbol);
+        }
+        if (formerly.Count != 1) return null;
+
+        var former = formerly[0];
+        var formerName = MetadataName(former);
+        var current = formerName is null ? null : await TryResolveAsync(formerName);
+        var currentLine = current?.Locations.FirstOrDefault(l => l.IsInSource)?.GetLineSpan().StartLinePosition.Line;
+        var nowName = MetadataName(now);
+        var fileName = Path.GetFileName(file);
+        var meant = current is null || currentLine is null
+            ? $"If you meant '{former.ToDisplayString()}': it is no longer in the solution, so there is nothing to do."
+            : $"If you meant '{former.ToDisplayString()}' (now at line {currentLine + 1}), call {toolName} with " +
+              $"fullyQualifiedName: \"{formerName}\".";
+        var other = nowName is null
+            ? $"If you meant '{now.ToDisplayString()}', get fresh positions with document_outline first."
+            : $"If you meant '{now.ToDisplayString()}', call {toolName} with fullyQualifiedName: \"{nowName}\".";
+        return $"Refused, this call did nothing: line {line}, column {column} of {fileName} is now on {Kind(now)} " +
+               $"'{now.ToDisplayString()}', but before an earlier edit in this session it was on {Kind(former)} " +
+               $"'{former.ToDisplayString()}', and no result since that edit has shown {fileName}, so this position " +
+               $"is probably out of date. {meant} {other}";
     }
 
     /// <summary>What a stale position pointed at before an earlier edit, and where that symbol is now.</summary>
