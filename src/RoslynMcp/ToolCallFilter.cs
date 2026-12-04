@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using Microsoft.CodeAnalysis;
 using ModelContextProtocol.Protocol;
 using ModelContextProtocol.Server;
 using RoslynMcp.Tools;
@@ -31,7 +32,9 @@ namespace RoslynMcp;
 /// 4. Stale positions. After deleting one method, models reuse the next method's line number from a result
 ///    taken before the delete; it now points at something else. A write result now starts with a
 ///    <c>positionsShifted</c> field naming the edited files, and an error from a positional call into a file
-///    edited earlier in the session says that its line numbers may be stale.
+///    edited earlier in the session says that its line numbers may be stale. Where the server can tell what
+///    used to be at that line (it keeps the pre-edit solution), the error names that symbol, where it is now,
+///    and the fullyQualifiedName to retry with: Qwen3-8B stopped at the generic note and reported success.
 /// </summary>
 public static class ToolCallFilter
 {
@@ -79,12 +82,14 @@ public static class ToolCallFilter
             }
         }
 
+        var before = WorkspaceHost.LoadedPath is null ? null : WorkspaceHost.Current;  // immutable snapshot
         var result = await next(context, cancellationToken);
         if (args is not null && args.TryGetValue("dryRun", out var dr) && dr.ValueKind == JsonValueKind.True)
         {
             LeadWithDryRunNote(name, result);
         }
-        TrackEdits(name, args, result);
+        TrackEdits(name, args, result, before);
+        await AddFormerSymbolHintAsync(args, result, cancellationToken);
         if (autoLoaded is not null)
         {
             result.Content.Add(new TextContentBlock
@@ -138,15 +143,20 @@ public static class ToolCallFilter
 
     private static readonly ConcurrentDictionary<string, byte> EditedFiles = new(StringComparer.Ordinal);
 
+    /// <summary>Per edited file, the solutions as they were before each edit to it (oldest first).</summary>
+    private static readonly ConcurrentDictionary<string, List<Solution>> PreEditSolutions = new(StringComparer.Ordinal);
+
     /// <summary>
     /// Records files changed by an applied write and says so at the top of its result; adds a stale-position
     /// hint to an error from a positional call into a file edited earlier. A load_solution call starts over.
     /// </summary>
-    public static void TrackEdits(string toolName, IDictionary<string, JsonElement>? args, CallToolResult result)
+    public static void TrackEdits(string toolName, IDictionary<string, JsonElement>? args, CallToolResult result,
+        Solution? before = null)
     {
         if (toolName == "load_solution")
         {
             EditedFiles.Clear();
+            PreEditSolutions.Clear();
             return;
         }
         if (result.IsError == true || result.Content.Count == 0 || result.Content[0] is not TextContentBlock block) return;
@@ -191,7 +201,16 @@ public static class ToolCallFilter
             .Distinct(StringComparer.Ordinal)
             .ToList();
         if (files.Count == 0) return;
-        foreach (var f in files) EditedFiles[f] = 0;
+        foreach (var f in files)
+        {
+            EditedFiles[f] = 0;
+            if (before is null) continue;
+            var snapshots = PreEditSolutions.GetOrAdd(f, _ => []);
+            lock (snapshots)
+            {
+                if (!snapshots.Contains(before)) snapshots.Add(before);
+            }
+        }
 
         var note = $"Edited: {string.Join(", ", files.Select(Path.GetFileName))}. Line and column numbers for " +
                    (files.Count == 1 ? "this file" : "these files") + " from earlier results are now out of date; " +
@@ -204,6 +223,139 @@ public static class ToolCallFilter
         }
         block.Text = rewritten.ToJsonString();
     }
+
+    /// <summary>
+    /// For an error from a positional call into a file edited earlier in the session: finds the declaration whose
+    /// name was at that line and column before an edit, and appends to the error what it was, where it is now and
+    /// the fullyQualifiedName to retry with (or that it has since been removed). Does nothing when no single
+    /// declaration matches.
+    /// </summary>
+    public static async Task AddFormerSymbolHintAsync(IDictionary<string, JsonElement>? args, CallToolResult result,
+        CancellationToken cancellationToken = default)
+    {
+        if (args is null || result.Content.Count == 0 || result.Content[0] is not TextContentBlock block) return;
+        if (!args.TryGetValue("filePath", out var fp) || fp.ValueKind != JsonValueKind.String) return;
+        if (!args.TryGetValue("line", out var ln) || !ln.TryGetInt32(out var line)) return;
+        var column = args.TryGetValue("column", out var cl) && cl.TryGetInt32(out var c) ? c : 0;
+        if (!PreEditSolutions.TryGetValue(Normalize(fp.GetString()!), out var snapshots)) return;
+
+        JsonObject? original;
+        try
+        {
+            original = JsonNode.Parse(block.Text) as JsonObject;
+        }
+        catch (JsonException)
+        {
+            return;
+        }
+        if (original?["error"] is not JsonValue err || !err.TryGetValue<string>(out var message)) return;
+
+        List<Solution> solutions;
+        lock (snapshots) solutions = [.. snapshots];
+        var formerly = new List<ISymbol>();
+        foreach (var solution in solutions)
+        {
+            var symbol = await DeclarationAtAsync(solution, Normalize(fp.GetString()!), line, column, cancellationToken);
+            if (symbol is not null && !formerly.Any(s => SameSymbol(s, symbol))) formerly.Add(symbol);
+        }
+        if (formerly.Count != 1) return;
+
+        var former = formerly[0];
+        var name = MetadataName(former);
+        var current = name is null ? null : await TryResolveAsync(name);
+        var location = current?.Locations.FirstOrDefault(l => l.IsInSource)?.GetLineSpan();
+        string hint;
+        if (current is null || location is null)
+        {
+            hint = $" Before that edit, line {line} was {Kind(former)} '{former.ToDisplayString()}'" +
+                   (name is null ? "." : ", which is no longer in the solution (already removed?).");
+        }
+        else
+        {
+            var pos = location.Value.StartLinePosition;
+            hint = $" Before that edit, line {line} was {Kind(former)} '{former.ToDisplayString()}'; it is now at line " +
+                   $"{pos.Line + 1}, column {pos.Character + 1}. To act on it, call again with fullyQualifiedName: \"{name}\" " +
+                   "instead of filePath/line/column.";
+        }
+        original["error"] = message + hint;
+        block.Text = original.ToJsonString();
+    }
+
+    private static async Task<ISymbol?> DeclarationAtAsync(Solution solution, string file, int line, int column,
+        CancellationToken cancellationToken)
+    {
+        var document = solution.GetDocumentIdsWithFilePath(file).Select(solution.GetDocument).FirstOrDefault(d => d is not null);
+        if (document is null) return null;
+        var text = await document.GetTextAsync(cancellationToken);
+        if (line < 1 || line > text.Lines.Count) return null;
+        var textLine = text.Lines[line - 1];
+        var position = textLine.Start + Math.Clamp(column - 1, 0, textLine.Span.Length);
+        var root = await document.GetSyntaxRootAsync(cancellationToken);
+        var model = await document.GetSemanticModelAsync(cancellationToken);
+        if (root is null || model is null) return null;
+
+        // The innermost declaration whose name sits on the requested line: the positions models reuse come
+        // from results that point at a declaration's identifier.
+        for (var node = root.FindToken(position).Parent; node is not null; node = node.Parent)
+        {
+            var symbol = model.GetDeclaredSymbol(node, cancellationToken);
+            if (symbol is null || symbol is INamespaceSymbol) continue;
+            if (symbol.Locations.Any(l => l.IsInSource && l.SourceTree == node.SyntaxTree &&
+                                          l.GetLineSpan().StartLinePosition.Line == line - 1))
+            {
+                return symbol;
+            }
+        }
+        return null;
+    }
+
+    private static async Task<ISymbol?> TryResolveAsync(string fullyQualifiedName)
+    {
+        try
+        {
+            return await RefactorTools.ResolveByFullyQualifiedNameAsync(WorkspaceHost.Current, fullyQualifiedName);
+        }
+        catch (InvalidOperationException)
+        {
+            return null;
+        }
+    }
+
+    private static bool SameSymbol(ISymbol a, ISymbol b) =>
+        MetadataName(a) == MetadataName(b) && a.ToDisplayString() == b.ToDisplayString();
+
+    private static string Kind(ISymbol symbol) => symbol switch
+    {
+        IMethodSymbol => "method",
+        IPropertySymbol => "property",
+        IFieldSymbol => "field",
+        IEventSymbol => "event",
+        INamedTypeSymbol t => t.TypeKind.ToString().ToLowerInvariant(),
+        _ => symbol.Kind.ToString().ToLowerInvariant(),
+    };
+
+    /// <summary>
+    /// The name ResolveByFullyQualifiedNameAsync accepts: 'Ns.Type', 'Ns.Outer+Inner.Member', and a parameter list
+    /// for an overloaded method. Null for constructors and other members that can't be named that way.
+    /// </summary>
+    public static string? MetadataName(ISymbol symbol)
+    {
+        if (symbol is INamedTypeSymbol type) return TypeMetadataName(type);
+        if (symbol.ContainingType is null || symbol is IMethodSymbol { MethodKind: not MethodKind.Ordinary }) return null;
+        var name = TypeMetadataName(symbol.ContainingType) + "." + symbol.Name;
+        if (symbol is IMethodSymbol method && symbol.ContainingType.GetMembers(symbol.Name).Length > 1)
+        {
+            name += "(" + string.Join(", ", method.Parameters.Select(p => p.Type.ToDisplayString())) + ")";
+        }
+        return name;
+    }
+
+    private static string TypeMetadataName(INamedTypeSymbol type) =>
+        type.ContainingType is not null
+            ? TypeMetadataName(type.ContainingType) + "+" + type.MetadataName
+            : type.ContainingNamespace is { IsGlobalNamespace: false } ns
+                ? ns.ToDisplayString() + "." + type.MetadataName
+                : type.MetadataName;
 
     private static string Normalize(string path)
     {
