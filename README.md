@@ -66,9 +66,17 @@ Two more allowances for less precise clients, smaller local models especially:
   conflicts, that the real call wouldn't apply either). Models were previewing every edit and
   then reporting the work as done.
 - **Edits say which positions moved.** A write result starts with a `positionsShifted` field naming
-  the edited files: line numbers for them from earlier results are out of date. If a later
-  call by position into one of those files fails, the error says so. Models were deleting one
-  method and then reusing the next one's old line number.
+  the edited files: line numbers for them from earlier results are out of date. Models were
+  deleting one method and then reusing the next one's old line number. The server keeps the
+  pre-edit solution, so it can tell what an old position meant:
+  - If a call by an old position fails and the position was exactly on a member's name before
+    the edit, the call is run again on that member by `fullyQualifiedName`, and the result
+    starts with a `positionAdjusted` field saying so.
+  - If an old position now lands exactly on a *different* member's name, and nothing since the
+    edit has shown the file, the call is refused instead of acting on the wrong member. The
+    error names both members and the `fullyQualifiedName` for each.
+  - Otherwise an error by position into an edited file names what used to be at that line and
+    where it is now.
 - **A fixed tool order.** `tools/list` returns the tools in one pinned order (`ToolOrder.cs`), not
   the SDK's enumeration order. The order is part of what a model reads: an SDK upgrade that only
   reshuffled it turned one model's deletes into previews. The pinned order is the v2.2.0 one, which
@@ -82,6 +90,9 @@ v2.1 adds one more read-only tool (`find_callers`) and three more that write
 compile-before-write contract; see "v2.1" at the end.
 v2.2 adds `dryRun` to every write tool, a Claude Code plugin that installs the server on
 first launch, and the tools marked v2.2 above; see "v2.2" at the end.
+v2.3 adds no tools: it is the model-ergonomics release (argument coercion, auto-load, loose
+names, dry-run and stale-position handling, the fixed tool order), all from benchmarking
+small local models driving the server.
 
 ## Install as a Claude Code plugin
 
@@ -108,8 +119,8 @@ RoslynMcp ships as a .NET global tool, attached to each
 Needs the .NET 10 SDK, which the server also uses to load your solution through MSBuild:
 
 ```bash
-gh release download v2.2.0 -R sharpdaddy59/RoslynMcp -p '*.nupkg' -D /tmp/roslynmcp
-dotnet tool install -g RoslynMcp --version 2.2.0 --add-source /tmp/roslynmcp    # puts `roslyn-mcp` on PATH
+gh release download v2.3.0 -R sharpdaddy59/RoslynMcp -p '*.nupkg' -D /tmp/roslynmcp
+dotnet tool install -g RoslynMcp --version 2.3.0 --add-source /tmp/roslynmcp    # puts `roslyn-mcp` on PATH
 ```
 
 Pin `--version` to the release you downloaded: `dotnet tool install` still consults
