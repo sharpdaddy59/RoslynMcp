@@ -133,4 +133,66 @@ public class StaleLineHintTests : IAsyncLifetime
             await File.WriteAllTextAsync(RemovableFile, original);
         }
     }
+
+    /// <summary>A real positional delete_member call, then the filter's retry step, as Create runs them.</summary>
+    private static async Task<(string Text, string? Note, Dictionary<string, JsonElement> Args)> DeleteWithRetryAsync(
+        int line, int column)
+    {
+        var args = Args(new { filePath = RemovableFile, line, column });
+        var first = Text(await DeletionTools.DeleteMember(RemovableFile, line, column));
+        var (result, note) = await ToolCallFilter.RetryAtFormerSymbolAsync(args, first, async _ =>
+            Text(await DeletionTools.DeleteMember(fullyQualifiedName: args["fullyQualifiedName"].GetString())));
+        if (note is not null) ToolCallFilter.LeadWithPositionNote(result, note);
+        return (((TextContentBlock)result.Content[0]).Text, note, args);
+    }
+
+    [Fact]
+    public async Task Runs_a_failed_call_at_a_stale_position_on_the_member_that_was_there()
+    {
+        var original = await File.ReadAllTextAsync(RemovableFile);
+        try
+        {
+            var oldLines = await DeleteDeadHelperAsync();
+            var (line, column) = Find(oldLines, "LooksDead()");
+
+            var (text, note, args) = await DeleteWithRetryAsync(line, column);
+
+            note.Should().StartWith($"Stale position adjusted: line {line} of Removable.cs held method 'FixtureLib.Removable.LooksDead()'");
+            var json = JsonDocument.Parse(text).RootElement;
+            json.EnumerateObject().First().Name.Should().Be("positionAdjusted");
+            json.GetProperty("applied").GetBoolean().Should().BeTrue();
+            (await File.ReadAllTextAsync(RemovableFile)).Should().NotContain("LooksDead()");
+            args.Should().ContainKey("fullyQualifiedName").And.NotContainKey("line");
+        }
+        finally
+        {
+            await File.WriteAllTextAsync(RemovableFile, original);
+        }
+    }
+
+    [Fact]
+    public async Task Does_not_retry_when_the_column_was_not_on_the_name_or_the_member_is_gone()
+    {
+        var original = await File.ReadAllTextAsync(RemovableFile);
+        try
+        {
+            var oldLines = await DeleteDeadHelperAsync();
+
+            var (line, _) = Find(oldLines, "LooksDead()");
+            var (text, note, args) = await DeleteWithRetryAsync(line, 1);  // line right, column not on the name
+            note.Should().BeNull();
+            text.Should().Contain("\"error\"");
+            args.Should().ContainKey("line").And.NotContainKey("fullyQualifiedName");
+
+            var (deadLine, deadColumn) = Find(oldLines, "DeadHelper()");
+            (_, note, _) = await DeleteWithRetryAsync(deadLine, deadColumn);  // already deleted
+            note.Should().BeNull();
+
+            (await File.ReadAllTextAsync(RemovableFile)).Should().Contain("LooksDead()");
+        }
+        finally
+        {
+            await File.WriteAllTextAsync(RemovableFile, original);
+        }
+    }
 }

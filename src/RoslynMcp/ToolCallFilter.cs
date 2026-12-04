@@ -3,6 +3,7 @@ using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.Text;
 using ModelContextProtocol.Protocol;
 using ModelContextProtocol.Server;
 using RoslynMcp.Tools;
@@ -35,6 +36,9 @@ namespace RoslynMcp;
 ///    edited earlier in the session says that its line numbers may be stale. Where the server can tell what
 ///    used to be at that line (it keeps the pre-edit solution), the error names that symbol, where it is now,
 ///    and the fullyQualifiedName to retry with: Qwen3-8B stopped at the generic note and reported success.
+///    It also skipped that named retry, so when the failed call's line and column were exactly on a declaration's
+///    name before the edit, nothing is declared there now and the symbol still exists, the call is run again on
+///    that symbol by fullyQualifiedName and the result leads with a <c>positionAdjusted</c> note saying so.
 /// </summary>
 public static class ToolCallFilter
 {
@@ -84,12 +88,19 @@ public static class ToolCallFilter
 
         var before = WorkspaceHost.LoadedPath is null ? null : WorkspaceHost.Current;  // immutable snapshot
         var result = await next(context, cancellationToken);
+        string? adjusted = null;
+        if (args is not null && context.MatchedPrimitive is McpServerTool called &&
+            HasProperty(called.ProtocolTool.InputSchema, "fullyQualifiedName"))
+        {
+            (result, adjusted) = await RetryAtFormerSymbolAsync(args, result, ct => next(context, ct).AsTask(), cancellationToken);
+        }
         if (args is not null && args.TryGetValue("dryRun", out var dr) && dr.ValueKind == JsonValueKind.True)
         {
             LeadWithDryRunNote(name, result);
         }
         TrackEdits(name, args, result, before);
         await AddFormerSymbolHintAsync(name, args, result, cancellationToken);
+        if (adjusted is not null) LeadWithPositionNote(result, adjusted);
         if (autoLoaded is not null)
         {
             result.Content.Add(new TextContentBlock
@@ -224,21 +235,143 @@ public static class ToolCallFilter
         block.Text = rewritten.ToJsonString();
     }
 
+    /// <summary>What a stale position pointed at before an earlier edit, and where that symbol is now.</summary>
+    public sealed record FormerSymbol(ISymbol Former, string? Name, ISymbol? Current, LinePosition? Now,
+        bool ExactName, bool DeclarationThereNow);
+
     /// <summary>
-    /// For an error from a positional call into a file edited earlier in the session: finds the declaration whose
-    /// name was at that line and column before an edit, and appends to the error what it was, where it is now and
-    /// the fullyQualifiedName to retry with (or that it has since been removed). Does nothing when no single
-    /// declaration matches.
+    /// For a positional call (filePath + line) into a file edited earlier in the session: the single declaration
+    /// whose name was on that line before an edit (null when none or several match), whether the column pointed
+    /// exactly at its name, and whether that symbol still exists.
+    /// </summary>
+    public static async Task<FormerSymbol?> FindFormerSymbolAsync(IDictionary<string, JsonElement>? args,
+        CancellationToken cancellationToken = default)
+    {
+        if (args is null) return null;
+        if (!args.TryGetValue("filePath", out var fp) || fp.ValueKind != JsonValueKind.String) return null;
+        if (!args.TryGetValue("line", out var ln) || !ln.TryGetInt32(out var line)) return null;
+        var column = args.TryGetValue("column", out var cl) && cl.TryGetInt32(out var c) ? c : 0;
+        var file = Normalize(fp.GetString()!);
+        if (!PreEditSolutions.TryGetValue(file, out var snapshots)) return null;
+
+        List<Solution> solutions;
+        lock (snapshots) solutions = [.. snapshots];
+        var formerly = new List<(ISymbol Symbol, bool Exact)>();
+        foreach (var solution in solutions)
+        {
+            var (symbol, exact) = await DeclarationAtAsync(solution, file, line, column, cancellationToken);
+            if (symbol is null) continue;
+            var i = formerly.FindIndex(f => SameSymbol(f.Symbol, symbol));
+            if (i < 0) formerly.Add((symbol, exact));
+            else if (exact) formerly[i] = (formerly[i].Symbol, true);
+        }
+        if (formerly.Count != 1) return null;
+
+        var (former, exactName) = formerly[0];
+        var name = MetadataName(former);
+        var current = name is null ? null : await TryResolveAsync(name);
+        var now = current?.Locations.FirstOrDefault(l => l.IsInSource)?.GetLineSpan().StartLinePosition;
+        var (there, thereExact) = await DeclarationAtAsync(WorkspaceHost.Current, file, line, column, cancellationToken);
+        return new FormerSymbol(former, name, now is null ? null : current, now, exactName, there is not null && thereExact);
+    }
+
+    /// <summary>
+    /// When a positional call into an edited file failed, its line and column pointed exactly at a declaration's
+    /// name before an edit, nothing is declared at that spot now, and the symbol still exists: runs the call again
+    /// on that symbol by fullyQualifiedName (filePath/line/column removed from <paramref name="args"/>). Returns the
+    /// retried result and a note saying what was done, or the original result (and arguments) unchanged.
+    /// Found on the bench: Qwen3-8B, told exactly how to retry, moved on and reported the delete done.
+    /// </summary>
+    public static async Task<(CallToolResult Result, string? Note)> RetryAtFormerSymbolAsync(
+        IDictionary<string, JsonElement> args, CallToolResult result,
+        Func<CancellationToken, Task<CallToolResult>> call, CancellationToken cancellationToken = default)
+    {
+        if (ErrorMessage(result) is null) return (result, null);
+        if (await FindFormerSymbolAsync(args, cancellationToken) is not
+            { ExactName: true, DeclarationThereNow: false, Current: not null, Name: { } name, Now: { } now } former)
+        {
+            return (result, null);
+        }
+
+        var saved = new Dictionary<string, JsonElement>(args);
+        var file = Path.GetFileName(args["filePath"].GetString()!);
+        var line = args["line"].GetInt32();
+        args.Remove("filePath");
+        args.Remove("line");
+        args.Remove("column");
+        args["fullyQualifiedName"] = JsonSerializer.SerializeToElement(name);
+
+        var retried = await call(cancellationToken);
+        if (ErrorMessage(retried) is not null)
+        {
+            args.Clear();
+            foreach (var (k, v) in saved) args[k] = v;
+            return (result, null);
+        }
+        var display = former.Former.ToDisplayString();
+        return (retried, $"Stale position adjusted: line {line} of {file} held {Kind(former.Former)} '{display}' before " +
+                         $"an earlier edit in this session; it is now at line {now.Line + 1}. This call was run on " +
+                         $"'{display}' (fullyQualifiedName: \"{name}\"), not on line {line}. For further calls get fresh " +
+                         "positions (document_outline, find_unused_members) or pass fullyQualifiedName.");
+    }
+
+    /// <summary>Puts the position note first, or second after a dryRunOnly note.</summary>
+    public static void LeadWithPositionNote(CallToolResult result, string note)
+    {
+        JsonObject? original = null;
+        if (result.Content.Count > 0 && result.Content[0] is TextContentBlock block)
+        {
+            try { original = JsonNode.Parse(block.Text) as JsonObject; }
+            catch (JsonException) { }
+        }
+        if (original is null)
+        {
+            result.Content.Add(new TextContentBlock { Text = ToolJson.Ok(new { positionAdjusted = note }) });
+            return;
+        }
+        var rewritten = new JsonObject();
+        if (original["dryRunOnly"] is { } dry)
+        {
+            original.Remove("dryRunOnly");
+            rewritten["dryRunOnly"] = dry;
+        }
+        rewritten["positionAdjusted"] = note;
+        foreach (var (key, value) in original.ToList())
+        {
+            original.Remove(key);
+            rewritten[key] = value;
+        }
+        ((TextContentBlock)result.Content[0]).Text = rewritten.ToJsonString();
+    }
+
+    private static string? ErrorMessage(CallToolResult result)
+    {
+        if (result.Content.Count == 0 || result.Content[0] is not TextContentBlock block) return result.IsError == true ? "" : null;
+        try
+        {
+            return JsonNode.Parse(block.Text) is JsonObject o && o["error"] is JsonValue e && e.TryGetValue<string>(out var m)
+                ? m
+                : result.IsError == true ? block.Text : null;
+        }
+        catch (JsonException)
+        {
+            return result.IsError == true ? block.Text : null;
+        }
+    }
+
+    private static bool HasProperty(JsonElement schema, string name) =>
+        schema.ValueKind == JsonValueKind.Object && schema.TryGetProperty("properties", out var props) &&
+        props.ValueKind == JsonValueKind.Object && props.TryGetProperty(name, out _);
+
+    /// <summary>
+    /// For an error from a positional call into a file edited earlier in the session: names the declaration that
+    /// was at that line before an edit, where it is now and the fullyQualifiedName to retry with (or that it has
+    /// since been removed). Does nothing when no single declaration matches.
     /// </summary>
     public static async Task AddFormerSymbolHintAsync(string toolName, IDictionary<string, JsonElement>? args, CallToolResult result,
         CancellationToken cancellationToken = default)
     {
-        if (args is null || result.Content.Count == 0 || result.Content[0] is not TextContentBlock block) return;
-        if (!args.TryGetValue("filePath", out var fp) || fp.ValueKind != JsonValueKind.String) return;
-        if (!args.TryGetValue("line", out var ln) || !ln.TryGetInt32(out var line)) return;
-        var column = args.TryGetValue("column", out var cl) && cl.TryGetInt32(out var c) ? c : 0;
-        if (!PreEditSolutions.TryGetValue(Normalize(fp.GetString()!), out var snapshots)) return;
-
+        if (result.Content.Count == 0 || result.Content[0] is not TextContentBlock block) return;
         JsonObject? original;
         try
         {
@@ -249,26 +382,15 @@ public static class ToolCallFilter
             return;
         }
         if (original?["error"] is not JsonValue err || !err.TryGetValue<string>(out var message)) return;
+        if (await FindFormerSymbolAsync(args, cancellationToken) is not { } found) return;
 
-        List<Solution> solutions;
-        lock (snapshots) solutions = [.. snapshots];
-        var formerly = new List<ISymbol>();
-        foreach (var solution in solutions)
-        {
-            var symbol = await DeclarationAtAsync(solution, Normalize(fp.GetString()!), line, column, cancellationToken);
-            if (symbol is not null && !formerly.Any(s => SameSymbol(s, symbol))) formerly.Add(symbol);
-        }
-        if (formerly.Count != 1) return;
-
-        var former = formerly[0];
-        var name = MetadataName(former);
-        var current = name is null ? null : await TryResolveAsync(name);
-        var location = current?.Locations.FirstOrDefault(l => l.IsInSource)?.GetLineSpan();
+        var (former, name) = (found.Former, found.Name);
         // Lead with what happened and the exact retry: models skimmed past a hint at the end of a long error
         // and reported the task done. The tool's own message follows, without the generic stale-line note.
-        var file = Path.GetFileName(fp.GetString()!);
+        var file = Path.GetFileName(args!["filePath"].GetString()!);
+        var line = args["line"].GetInt32();
         var detail = message.Split(" Note: ")[0];
-        if (current is null || location is null)
+        if (found.Current is null || found.Now is not { } pos)
         {
             original["error"] = $"Stale position: line {line} of {file} held {Kind(former)} '{former.ToDisplayString()}' " +
                                 "before an earlier edit in this session" +
@@ -277,7 +399,6 @@ public static class ToolCallFilter
         }
         else
         {
-            var pos = location.Value.StartLinePosition;
             original["error"] = $"Stale position, this call did nothing: line {line} of {file} held {Kind(former)} " +
                                 $"'{former.ToDisplayString()}' before an earlier edit in this session; it is now at line " +
                                 $"{pos.Line + 1}, column {pos.Character + 1} and is unchanged. Next step: call {toolName} again " +
@@ -286,32 +407,36 @@ public static class ToolCallFilter
         block.Text = original.ToJsonString();
     }
 
-    private static async Task<ISymbol?> DeclarationAtAsync(Solution solution, string file, int line, int column,
-        CancellationToken cancellationToken)
+    /// <summary>
+    /// The innermost declaration whose name sits on the requested line (the positions models reuse come from results
+    /// that point at a declaration's identifier), and whether the column falls on that name.
+    /// </summary>
+    private static async Task<(ISymbol? Symbol, bool ExactName)> DeclarationAtAsync(Solution solution, string file,
+        int line, int column, CancellationToken cancellationToken)
     {
         var document = solution.GetDocumentIdsWithFilePath(file).Select(solution.GetDocument).FirstOrDefault(d => d is not null);
-        if (document is null) return null;
+        if (document is null) return (null, false);
         var text = await document.GetTextAsync(cancellationToken);
-        if (line < 1 || line > text.Lines.Count) return null;
+        if (line < 1 || line > text.Lines.Count) return (null, false);
         var textLine = text.Lines[line - 1];
+        var columnOnLine = column >= 1 && column - 1 <= textLine.Span.Length;
         var position = textLine.Start + Math.Clamp(column - 1, 0, textLine.Span.Length);
         var root = await document.GetSyntaxRootAsync(cancellationToken);
         var model = await document.GetSemanticModelAsync(cancellationToken);
-        if (root is null || model is null) return null;
+        if (root is null || model is null) return (null, false);
 
-        // The innermost declaration whose name sits on the requested line: the positions models reuse come
-        // from results that point at a declaration's identifier.
         for (var node = root.FindToken(position).Parent; node is not null; node = node.Parent)
         {
             var symbol = model.GetDeclaredSymbol(node, cancellationToken);
             if (symbol is null || symbol is INamespaceSymbol) continue;
-            if (symbol.Locations.Any(l => l.IsInSource && l.SourceTree == node.SyntaxTree &&
-                                          l.GetLineSpan().StartLinePosition.Line == line - 1))
+            var name = symbol.Locations.FirstOrDefault(l => l.IsInSource && l.SourceTree == node.SyntaxTree &&
+                                                            l.GetLineSpan().StartLinePosition.Line == line - 1);
+            if (name is not null)
             {
-                return symbol;
+                return (symbol, columnOnLine && name.SourceSpan.Start <= position && position <= name.SourceSpan.End);
             }
         }
-        return null;
+        return (null, false);
     }
 
     private static async Task<ISymbol?> TryResolveAsync(string fullyQualifiedName)
