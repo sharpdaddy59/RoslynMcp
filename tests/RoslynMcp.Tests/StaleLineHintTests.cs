@@ -63,7 +63,7 @@ public class StaleLineHintTests : IAsyncLifetime
     {
         var error = Text("""{"error":"'string' is not declared in source in the loaded solution."}""");
         await ToolCallFilter.AddFormerSymbolHintAsync(
-            Args(new { filePath = RemovableFile, line, column }), error);
+            "delete_member", Args(new { filePath = RemovableFile, line, column }), error);
         return JsonDocument.Parse(((TextContentBlock)error.Content[0]).Text).RootElement.GetProperty("error").GetString()!;
     }
 
@@ -78,9 +78,9 @@ public class StaleLineHintTests : IAsyncLifetime
 
             var message = await ErrorWithHintAsync(line, column);
 
-            message.Should().StartWith("'string' is not declared");
-            message.Should().Contain($"Before that edit, line {line} was method 'FixtureLib.Removable.LooksDead()'");
-            message.Should().Contain("fullyQualifiedName: \"FixtureLib.Removable.LooksDead\"");
+            message.Should().StartWith($"Stale position, this call did nothing: line {line} of Removable.cs held method 'FixtureLib.Removable.LooksDead()'");
+            message.Should().Contain("Next step: call delete_member again with fullyQualifiedName: \"FixtureLib.Removable.LooksDead\"");
+            message.Should().EndWith("(Tool said: 'string' is not declared in source in the loaded solution.)");
             var (newLine, _) = Find(await File.ReadAllLinesAsync(RemovableFile), "LooksDead()");
             message.Should().Contain($"now at line {newLine},");
 
@@ -105,7 +105,8 @@ public class StaleLineHintTests : IAsyncLifetime
 
             var message = await ErrorWithHintAsync(line, column);
 
-            message.Should().Contain("'FixtureLib.Removable.DeadHelper()'").And.Contain("no longer in the solution");
+            message.Should().StartWith($"Stale position: line {line} of Removable.cs held method 'FixtureLib.Removable.DeadHelper()'")
+                .And.Contain("no longer in the solution").And.Contain("This call did nothing.");
             message.Should().NotContain("fullyQualifiedName: ");
         }
         finally

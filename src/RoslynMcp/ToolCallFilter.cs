@@ -89,7 +89,7 @@ public static class ToolCallFilter
             LeadWithDryRunNote(name, result);
         }
         TrackEdits(name, args, result, before);
-        await AddFormerSymbolHintAsync(args, result, cancellationToken);
+        await AddFormerSymbolHintAsync(name, args, result, cancellationToken);
         if (autoLoaded is not null)
         {
             result.Content.Add(new TextContentBlock
@@ -230,7 +230,7 @@ public static class ToolCallFilter
     /// the fullyQualifiedName to retry with (or that it has since been removed). Does nothing when no single
     /// declaration matches.
     /// </summary>
-    public static async Task AddFormerSymbolHintAsync(IDictionary<string, JsonElement>? args, CallToolResult result,
+    public static async Task AddFormerSymbolHintAsync(string toolName, IDictionary<string, JsonElement>? args, CallToolResult result,
         CancellationToken cancellationToken = default)
     {
         if (args is null || result.Content.Count == 0 || result.Content[0] is not TextContentBlock block) return;
@@ -264,20 +264,25 @@ public static class ToolCallFilter
         var name = MetadataName(former);
         var current = name is null ? null : await TryResolveAsync(name);
         var location = current?.Locations.FirstOrDefault(l => l.IsInSource)?.GetLineSpan();
-        string hint;
+        // Lead with what happened and the exact retry: models skimmed past a hint at the end of a long error
+        // and reported the task done. The tool's own message follows, without the generic stale-line note.
+        var file = Path.GetFileName(fp.GetString()!);
+        var detail = message.Split(" Note: ")[0];
         if (current is null || location is null)
         {
-            hint = $" Before that edit, line {line} was {Kind(former)} '{former.ToDisplayString()}'" +
-                   (name is null ? "." : ", which is no longer in the solution (already removed?).");
+            original["error"] = $"Stale position: line {line} of {file} held {Kind(former)} '{former.ToDisplayString()}' " +
+                                "before an earlier edit in this session" +
+                                (name is null ? "; positions in this file have moved." : ", and it is no longer in the solution.") +
+                                $" This call did nothing. (Tool said: {detail})";
         }
         else
         {
             var pos = location.Value.StartLinePosition;
-            hint = $" Before that edit, line {line} was {Kind(former)} '{former.ToDisplayString()}'; it is now at line " +
-                   $"{pos.Line + 1}, column {pos.Character + 1}. To act on it, call again with fullyQualifiedName: \"{name}\" " +
-                   "instead of filePath/line/column.";
+            original["error"] = $"Stale position, this call did nothing: line {line} of {file} held {Kind(former)} " +
+                                $"'{former.ToDisplayString()}' before an earlier edit in this session; it is now at line " +
+                                $"{pos.Line + 1}, column {pos.Character + 1} and is unchanged. Next step: call {toolName} again " +
+                                $"with fullyQualifiedName: \"{name}\" (instead of filePath/line/column). (Tool said: {detail})";
         }
-        original["error"] = message + hint;
         block.Text = original.ToJsonString();
     }
 
